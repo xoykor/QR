@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.Settings
 import android.util.Size
+import android.view.ScaleGestureDetector
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.Camera
@@ -23,6 +24,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -51,18 +53,22 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -72,6 +78,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -80,7 +87,9 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.xoykor.qr.model.QrScanResult
 import com.xoykor.qr.scanner.QrAnalyzer
 import com.xoykor.qr.ui.components.QrResultCard
+import java.util.Locale
 import java.util.concurrent.Executors
+import kotlin.math.abs
 
 @Composable
 fun CameraScannerScreen(
@@ -141,11 +150,37 @@ fun CameraScannerScreen(
     var frameWidth by remember { mutableIntStateOf(1) }
     var frameHeight by remember { mutableIntStateOf(1) }
     var boundCamera by remember { mutableStateOf<Camera?>(null) }
+    var zoomRatio by remember { mutableFloatStateOf(1f) }
+    var minZoomRatio by remember { mutableFloatStateOf(1f) }
+    var maxZoomRatio by remember { mutableFloatStateOf(4f) }
 
     val previewView = remember {
         PreviewView(context).apply {
             scaleType = PreviewView.ScaleType.FILL_CENTER
             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+        }
+    }
+
+    DisposableEffect(previewView) {
+        val scaleGestureDetector = ScaleGestureDetector(
+            context,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    val cam = boundCamera ?: return false
+                    val state = cam.cameraInfo.zoomState.value ?: return false
+                    val target = (state.zoomRatio * detector.scaleFactor)
+                        .coerceIn(state.minZoomRatio, state.maxZoomRatio)
+                    cam.cameraControl.setZoomRatio(target)
+                    return true
+                }
+            }
+        )
+        previewView.setOnTouchListener { _, event ->
+            scaleGestureDetector.onTouchEvent(event)
+            true
+        }
+        onDispose {
+            previewView.setOnTouchListener(null)
         }
     }
 
@@ -180,6 +215,7 @@ fun CameraScannerScreen(
 
     LaunchedEffect(lensFacing) {
         torchEnabled = false
+        zoomRatio = 1f
         val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
         cameraProviderFuture.addListener({
             val cameraProvider = cameraProviderFuture.get()
@@ -217,6 +253,11 @@ fun CameraScannerScreen(
                 )
                 boundCamera = camera
                 hasFlashUnit = camera.cameraInfo.hasFlashUnit()
+                camera.cameraInfo.zoomState.observe(lifecycleOwner) { zs ->
+                    zoomRatio = zs.zoomRatio
+                    minZoomRatio = zs.minZoomRatio
+                    maxZoomRatio = zs.maxZoomRatio.coerceAtLeast(zs.minZoomRatio)
+                }
             } catch (_: Exception) {
                 boundCamera = null
                 hasFlashUnit = false
@@ -320,6 +361,97 @@ fun CameraScannerScreen(
                     Icon(
                         imageVector = Icons.Rounded.Cameraswitch,
                         contentDescription = "Alternar câmera"
+                    )
+                }
+            }
+        }
+
+        // Floating zoom bar (hidden while displaying a detected QR result)
+        AnimatedVisibility(
+            visible = activeResult == null && maxZoomRatio > minZoomRatio + 0.05f,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(horizontal = 16.dp, vertical = 20.dp)
+        ) {
+            val presets = buildList {
+                if (minZoomRatio <= 0.6f) add(0.5f)
+                listOf(1f, 1.5f, 2f, 3f, 4f).forEach { p ->
+                    if (p in minZoomRatio..maxZoomRatio) add(p)
+                }
+            }.distinct()
+
+            Surface(
+                color = Color.Black.copy(alpha = 0.62f),
+                shape = RoundedCornerShape(20.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        presets.forEach { preset ->
+                            val isSelected = abs(zoomRatio - preset) < 0.12f
+                            val label = if (preset == preset.toInt().toFloat()) {
+                                "${preset.toInt()}x"
+                            } else {
+                                String.format(Locale.US, "%.1fx", preset)
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(
+                                        if (isSelected) MaterialTheme.colorScheme.primary
+                                        else Color.White.copy(alpha = 0.2f)
+                                    )
+                                    .clickable {
+                                        boundCamera?.cameraControl?.setZoomRatio(
+                                            preset.coerceIn(minZoomRatio, maxZoomRatio)
+                                        )
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (isSelected) MaterialTheme.colorScheme.onPrimary else Color.White
+                                )
+                            }
+                        }
+                        Text(
+                            text = String.format(Locale.US, "%.1fx", zoomRatio),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+
+                    Slider(
+                        value = zoomRatio.coerceIn(minZoomRatio, maxZoomRatio),
+                        onValueChange = { target ->
+                            boundCamera?.cameraControl?.setZoomRatio(
+                                target.coerceIn(minZoomRatio, maxZoomRatio)
+                            )
+                        },
+                        valueRange = minZoomRatio..maxZoomRatio,
+                        colors = SliderDefaults.colors(
+                            thumbColor = MaterialTheme.colorScheme.primary,
+                            activeTrackColor = MaterialTheme.colorScheme.primary,
+                            inactiveTrackColor = Color.White.copy(alpha = 0.28f)
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(28.dp)
                     )
                 }
             }
